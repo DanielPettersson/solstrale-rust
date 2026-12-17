@@ -25,7 +25,7 @@ debug = 1
 image = "0.25.9"
 simple-error = "0.3.2"
 enum_dispatch = "0.3.13"
-tobj = "4.0.3"
+tobj = "4.0.5"
 derive_more = { version = "2.1.1", features = ["constructor", "display"] }
 rayon = "1.11.0"
 bytemuck = "1.24.0"
@@ -41,7 +41,7 @@ criterion = "0.8.1"
 wgpu = "30.0.1"
 # Likewise unified with the normal dependency. The `obj_load` bench times tobj's parse
 # on its own, because it is the serial floor under everything the loader does after it.
-tobj = "4.0.3"
+tobj = "4.0.5"
 
 [[bench]]
 name = "solstrale_benchmark"
