@@ -297,21 +297,6 @@ fn roughness_from_shininess(ns: f32) -> f64 {
     (2. / (ns.max(0.) as f64 + 2.)).powf(0.25)
 }
 
-/// Three floats from an `unknown_param` value, `Ke 1 0.5 0.2` style. A single
-/// float is read as grey.
-fn parse_f32_3(s: &str) -> Option<[f32; 3]> {
-    let v = s
-        .split_whitespace()
-        .map(str::parse::<f32>)
-        .collect::<Result<Vec<f32>, _>>()
-        .ok()?;
-    match v.len() {
-        1 => Some([v[0]; 3]),
-        3 => Some([v[0], v[1], v[2]]),
-        _ => None,
-    }
-}
-
 /// Maps one MTL material onto the material types this crate has.
 ///
 /// Three things decide, in this order, each more specific than the next:
@@ -328,7 +313,7 @@ fn parse_f32_3(s: &str) -> Option<[f32; 3]> {
 /// would take the struct from 96 to 112 bytes. `Tf` is dropped for want of
 /// anything to map a transmission filter onto.
 fn material_from_mtl(m: &tobj::Material, albedo: Textures, normal: Option<Textures>) -> Materials {
-    if let Some(ke) = m.unknown_param.get("Ke").and_then(|s| parse_f32_3(s))
+    if let Some(ke) = m.emissive
         && ke.iter().any(|&c| c > 0.)
     {
         return DiffuseLight::new(ke[0] as f64, ke[1] as f64, ke[2] as f64, None).into();
@@ -889,8 +874,6 @@ mod tests {
 
     #[test]
     fn ke_is_a_diffuse_light() {
-        // Ke is not one of the fields tobj 4.0.3 parses, so this is also the
-        // test that the `unknown_param` read works.
         match material_at(&materials_fixture(), 2) {
             Materials::DiffuseLight(d) => {
                 assert_color(Vec3::new(3., 2., 1.), &d.tex);
