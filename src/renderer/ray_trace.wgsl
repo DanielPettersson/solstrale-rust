@@ -34,17 +34,22 @@ struct TriangleAttr {
     n2_oct: u32,
 }
 
+// The intersection test reads the first four fields only.
 struct QuadPos {
     Q: vec3<f32>,
     d: f32,
-    u: vec3<f32>,
-    _pad0: f32,
-    v: vec3<f32>,
-    _pad1: f32,
     normal: vec3<f32>,
+    _pad0: f32,
+    // v x w and w x u, where w = n / (n . n): dotted with the hit point's offset
+    // from Q they give its (u, v) coordinates.
+    alpha_axis: vec3<f32>,
+    _pad1: f32,
+    beta_axis: vec3<f32>,
     _pad2: f32,
-    w: vec3<f32>,
+    u: vec3<f32>,
     _pad3: f32,
+    v: vec3<f32>,
+    _pad4: f32,
 }
 
 struct QuadAttr {
@@ -560,17 +565,18 @@ struct ONB {
     w: vec3<f32>,
 }
 
+// Duff et al. 2017, "Building an Orthonormal Basis, Revisited": branchless,
+// and unit by construction for a unit w, so no further normalize.
 fn onb_from_w(n: vec3<f32>) -> ONB {
     var onb: ONB;
-    onb.w = normalize(n);
-    var a: vec3<f32>;
-    if (abs(onb.w.x) > 0.9) {
-        a = vec3<f32>(0.0, 1.0, 0.0);
-    } else {
-        a = vec3<f32>(1.0, 0.0, 0.0);
-    }
-    onb.v = normalize(cross(onb.w, a));
-    onb.u = cross(onb.w, onb.v);
+    let w = normalize(n);
+    // Not sign(): it is 0 at w.z == 0.
+    let s = select(-1.0, 1.0, w.z >= 0.0);
+    let a = -1.0 / (s + w.z);
+    let b = w.x * w.y * a;
+    onb.u = vec3<f32>(1.0 + s * w.x * w.x * a, s * b, -s * w.x);
+    onb.v = vec3<f32>(b, s + w.y * w.y * a, -w.y);
+    onb.w = w;
     return onb;
 }
 
@@ -596,13 +602,23 @@ fn random_cosine_direction(u: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(x, y, z);
 }
 
-fn random_to_sphere(radius: f32, distance_squared: f32, u: vec2<f32>) -> vec3<f32> {
+// 1 - cos(theta_max) of the cone a sphere subtends, as s / (1 + sqrt(1 - s)).
+// The direct `1 - sqrt(1 - s)` cancels in f32: 7% off at r/d = 1e-3 and exactly
+// 0 below 1e-4, which made a small distant light's pdf infinite. A point inside
+// the sphere gets the hemisphere toward its centre.
+fn sphere_cone_one_minus_cos(radius: f32, distance_squared: f32) -> f32 {
+    let s = min(radius * radius / distance_squared, 1.0);
+    return s / (1.0 + sqrt(1.0 - s));
+}
+
+fn random_to_sphere(one_minus_cos_max: f32, u: vec2<f32>) -> vec3<f32> {
     let r1 = u.x;
-    let r2 = u.y;
-    let z = 1.0 + r2 * (sqrt(abs(1.0 - radius * radius / distance_squared)) - 1.0);
+    // 1 - z, kept apart from z so sin^2 = (1 - z)(1 + z) does not cancel either.
+    let omz = u.y * one_minus_cos_max;
+    let z = 1.0 - omz;
 
     let phi = 2.0 * 3.14159265359 * r1;
-    let zz = sqrt(abs(1.0 - z * z));
+    let zz = sqrt(max(omz * (2.0 - omz), 0.0));
     let x = cos(phi) * zz;
     let y = sin(phi) * zz;
 
@@ -767,7 +783,7 @@ fn sphere_random_direction(s: Sphere, origin: vec3<f32>, u: vec2<f32>) -> vec3<f
     let radius = s.center_and_radius.w;
     let direction = center - origin;
     let uvw = onb_from_w(direction);
-    return onb_local(uvw, random_to_sphere(radius, dot(direction, direction), u));
+    return onb_local(uvw, random_to_sphere(sphere_cone_one_minus_cos(radius, dot(direction, direction)), u));
 }
 
 // The one definition of a light's solid-angle density, called by sample_light
@@ -797,8 +813,7 @@ fn light_prim_pdf(
         let center = s.center_and_radius.xyz;
         let radius = s.center_and_radius.w;
         let dist_sq = dot(center - origin, center - origin);
-        let cos_theta_max = sqrt(abs(1.0 - radius * radius / dist_sq));
-        let solid_angle = 2.0 * 3.14159265359 * (1.0 - cos_theta_max);
+        let solid_angle = 2.0 * 3.14159265359 * sphere_cone_one_minus_cos(radius, dist_sq);
         return 1.0 / solid_angle;
     }
 
@@ -1799,10 +1814,9 @@ fn hit_quad_t(
     let t = (q.d - dot(q.normal, r.origin)) / denom;
     if (t < t_min || t > t_max) { return false; }
 
-    let p = ray_at(r, t);
-    let planar_hit_point_vector = p - q.Q;
-    let alpha = dot(q.w, cross(planar_hit_point_vector, q.v));
-    let beta = dot(q.w, cross(q.u, planar_hit_point_vector));
+    let planar_hit_point_vector = ray_at(r, t) - q.Q;
+    let alpha = dot(planar_hit_point_vector, q.alpha_axis);
+    let beta = dot(planar_hit_point_vector, q.beta_axis);
 
     if (alpha < 0.0 || alpha > 1.0 || beta < 0.0 || beta > 1.0) { return false; }
 
