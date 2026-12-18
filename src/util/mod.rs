@@ -8,6 +8,7 @@ pub mod height_map;
 pub mod interval;
 pub(crate) mod luminance;
 pub mod rgb_color;
+pub mod submit_gate;
 pub mod texture_processing;
 pub mod tone_map;
 pub mod wgpu_util;

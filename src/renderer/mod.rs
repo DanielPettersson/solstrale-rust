@@ -7,6 +7,7 @@
 
 use crate::hittable::Hittable;
 use crate::post::PostProcessor;
+use crate::util::submit_gate;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -908,7 +909,7 @@ impl<'a> Renderer<'a> {
         // without rendering would otherwise hold it until someone else
         // submits, and a loop of them runs a shared GPU out of memory -- the
         // compositor's included.
-        queue.submit([]);
+        submit_gate::submit(queue, []);
         Ok(renderer)
     }
 
@@ -1211,7 +1212,7 @@ impl<'a> Renderer<'a> {
         if let Some(timer) = &self.timer {
             timer.resolve(&mut encoder);
         }
-        self.queue.submit([encoder.finish()]);
+        submit_gate::submit(self.queue, [encoder.finish()]);
         if let Some(timer) = &mut self.timer {
             timer.take(self.device);
         }
@@ -1337,7 +1338,7 @@ impl<'a> Renderer<'a> {
 
             let command_buffer = encoder.finish();
             let dispatch_start = Instant::now();
-            let submission = self.queue.submit([command_buffer]);
+            let submission = submit_gate::submit(self.queue, [command_buffer]);
 
             // Back-pressure. Queued submissions add directly to the frame
             // latency of a caller sharing the device, and without a wait this

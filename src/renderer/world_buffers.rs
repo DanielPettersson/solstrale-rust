@@ -16,6 +16,7 @@ use crate::renderer::gpu_data::{
     BvhNode, LightRef, Material, QuadAttr, QuadPos, Sphere, TriangleAttr, TrianglePos,
 };
 use crate::renderer::scene_flattener::{AtlasChange, Features, WorldLayout, WorldWrites};
+use crate::util::submit_gate;
 use crate::util::texture_processing::AtlasLayout;
 
 /// One arena array on the GPU.
@@ -61,7 +62,7 @@ impl GpuArray {
             encoder.copy_buffer_to_buffer(&self.buffer, 0, &grown, 0, capacity);
             // Submitted now, so that the writes queued after it -- which land at
             // the start of the next submission -- are not overwritten by it.
-            queue.submit([encoder.finish()]);
+            submit_gate::submit(queue, [encoder.finish()]);
         }
         self.buffer = grown;
         true
