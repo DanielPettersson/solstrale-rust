@@ -1,6 +1,7 @@
 //! Utility functions for working with wgpu
 use crate::util::gpu_timing::GpuTimer;
 use crate::util::luminance::LUMINANCE_WGSL;
+use crate::util::submit_gate;
 use crate::util::tone_map::ToneMapper;
 use bytemuck::AnyBitPattern;
 use once_cell::sync::Lazy;
@@ -456,7 +457,7 @@ pub fn buffer_to_image(
         "tone_map_pack",
     );
     encoder.copy_buffer_to_buffer(&packed_buffer, 0, &staging_buffer, 0, size);
-    queue.submit(Some(encoder.finish()));
+    submit_gate::submit(queue, Some(encoder.finish()));
 
     let buffer_slice = staging_buffer.slice(..);
     buffer_slice.map_async(wgpu::MapMode::Read, |_| {});
