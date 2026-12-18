@@ -13,7 +13,7 @@ mod tests {
         // Split hot/cold: traversal reads only the *Pos structs.
         assert_eq!(size_of::<TrianglePos>(), 48);
         assert_eq!(size_of::<TriangleAttr>(), 80);
-        assert_eq!(size_of::<QuadPos>(), 80);
+        assert_eq!(size_of::<QuadPos>(), 96);
         assert_eq!(size_of::<QuadAttr>(), 32);
         // Packed primitive reference, selection probability, alias pair.
         assert_eq!(size_of::<LightRef>(), 16);

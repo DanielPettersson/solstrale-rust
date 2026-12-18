@@ -79,22 +79,26 @@ pub struct QuadPos {
     pub q: [f32; 3],
     /// Plane offset along the normal
     pub d: f32,
-    /// First edge vector
-    pub u: [f32; 3],
-    /// Padding to keep vec3 alignment
-    pub _pad0: f32,
-    /// Second edge vector
-    pub v: [f32; 3],
-    /// Padding to keep vec3 alignment
-    pub _pad1: f32,
     /// Plane normal
     pub normal: [f32; 3],
     /// Padding to keep vec3 alignment
+    pub _pad0: f32,
+    /// `v x w`: the hit offset's dot with it is the `u` coordinate
+    pub alpha_axis: [f32; 3],
+    /// Padding to keep vec3 alignment
+    pub _pad1: f32,
+    /// `w x u`: the hit offset's dot with it is the `v` coordinate
+    pub beta_axis: [f32; 3],
+    /// Padding to keep vec3 alignment
     pub _pad2: f32,
-    /// Precomputed planar basis constant
-    pub w: [f32; 3],
+    /// First edge vector
+    pub u: [f32; 3],
     /// Padding to keep vec3 alignment
     pub _pad3: f32,
+    /// Second edge vector
+    pub v: [f32; 3],
+    /// Padding to keep vec3 alignment
+    pub _pad4: f32,
 }
 
 #[repr(C)]

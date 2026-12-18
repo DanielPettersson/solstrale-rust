@@ -1150,14 +1150,16 @@ impl WorldLayout {
                     quad_pos.push(QuadPos {
                         q: to_array(q.q),
                         d: q.d as f32,
-                        u: to_array(q.u),
-                        _pad0: 0.0,
-                        v: to_array(q.v),
-                        _pad1: 0.0,
                         normal: to_array(q.normal),
+                        _pad0: 0.0,
+                        alpha_axis: to_array(q.v.cross(q.w)),
+                        _pad1: 0.0,
+                        beta_axis: to_array(q.w.cross(q.u)),
                         _pad2: 0.0,
-                        w: to_array(q.w),
+                        u: to_array(q.u),
                         _pad3: 0.0,
+                        v: to_array(q.v),
+                        _pad4: 0.0,
                     });
                     quad_attr.push(QuadAttr {
                         tangent: to_array(q.u.unit()),
