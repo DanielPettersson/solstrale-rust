@@ -160,7 +160,11 @@ denoised image is what you want.
 amortise dispatch overhead and collapse the per-sample read-modify-write of the
 accumulation buffer, but render progress is reported less often and camera
 changes take longer to take effect. The renderer tunes the actual size down from
-here to keep a single dispatch inside one vsync interval.
+here to keep a single dispatch inside one vsync interval. A sample that alone
+takes longer than that, as one of a large mesh can, is traced in interleaved
+bands of rows, a dispatch each, so a caller sharing the device still gets its
+frames in between. The first batch of a render is traced in such bands whatever
+it costs, since nothing is known about the scene yet.
 
 `variance_threshold` is a noise floor, not only a speed knob: retiring is
 permanent, so a pixel keeps whatever error it had when it passed the test and no

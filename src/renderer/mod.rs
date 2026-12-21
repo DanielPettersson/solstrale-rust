@@ -188,7 +188,8 @@ pub struct RenderConfig {
     /// read-modify-write of the accumulation buffer, at the cost of coarser
     /// progress reporting and slower response to camera changes. The renderer
     /// tunes the actual size down from here to keep a single dispatch within
-    /// `TARGET_DISPATCH`.
+    /// `TARGET_DISPATCH`, and traces a sample that alone takes longer in
+    /// bands of rows, a dispatch each.
     pub samples_per_batch: u32,
     /// Minimum samples a pixel must accumulate before adaptive sampling can
     /// consider it converged.
@@ -404,8 +405,9 @@ pub struct RenderProgress {
     ///
     /// The same buffer from one progress report to the next, so a caller
     /// caching a bind group per buffer handle rarely rebuilds it -- but not for
-    /// the life of the render: a new size, or a chain that becomes empty or
-    /// stops being so, publishes a different buffer.
+    /// the life of the render: a new size, a chain that becomes empty or
+    /// stops being so, or a batch traced in bands after the chain became
+    /// empty, publishes a different buffer.
     pub output_buffer: wgpu::Buffer,
     /// Width of the image in `output_buffer`, which is what a caller should
     /// take its stride from rather than from what it asked for.
@@ -425,6 +427,61 @@ const TARGET_DISPATCH: Duration = Duration::from_millis(12);
 /// Ceiling on the adaptive batch size, so a very cheap scene does not end up
 /// reporting progress once a second.
 const MAX_BATCH: u32 = 64;
+
+/// Bands each sample of a render's first batch is traced in, before anything
+/// is known about what one costs. Few enough to cost little on a cheap scene,
+/// many enough that a sample of a large mesh does not stall the caller long.
+const START_BANDS: u32 = 16;
+
+/// Ceiling on the bands a sample is split into. Each costs a submission and a
+/// wait, and the budget is met long before this on any scene worth tracing.
+const MAX_BANDS: u32 = 64;
+
+/// What one dispatch traces: `batch` samples of one of `bands` bands of the
+/// image. A sample that costs more than [`TARGET_DISPATCH`] is split, so a
+/// caller sharing the queue gets its frames in between the bands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Step {
+    batch: u32,
+    bands: u32,
+}
+
+impl Step {
+    /// Samples of the whole image in one dispatch
+    fn work(&self) -> f64 {
+        self.batch as f64 / self.bands as f64
+    }
+
+    fn for_work(work: f64) -> Step {
+        if work >= 1. {
+            Step {
+                batch: (work as u32).min(MAX_BATCH),
+                bands: 1,
+            }
+        } else {
+            Step {
+                batch: 1,
+                bands: ((1. / work.max(f64::MIN_POSITIVE)).ceil() as u32).clamp(1, MAX_BANDS),
+            }
+        }
+    }
+
+    /// What a restart starts with: a single sample, to get an image of the new
+    /// view out fast, still in as many bands as one takes.
+    fn restarted(self) -> Step {
+        Step { batch: 1, ..self }
+    }
+
+    /// What a render starts with: the configured batch, in bands that each
+    /// trace a sixteenth of a sample
+    fn start(batch: u32) -> Step {
+        let batch = batch.max(1);
+        Step {
+            batch,
+            bands: (batch * START_BANDS).min(MAX_BANDS),
+        }
+    }
+}
 
 /// What a dispatch costs in wall clock time: a fixed per-dispatch term plus a
 /// per-sample one.
@@ -469,6 +526,11 @@ const COST_HISTORY: usize = 16;
 /// told apart and the fit is not attempted.
 const MIN_BATCH_VARIANCE: f64 = 0.2;
 
+/// The same relative to the mean batch size squared, which is what decides
+/// for the small batches and the fractions of a sample that bands trace. A
+/// window with one batch half the size of the rest passes it.
+const MIN_RELATIVE_BATCH_VARIANCE: f64 = 0.01;
+
 /// Floor under a per-sample estimate. Only guards the divisions; a slope this
 /// small already asks for [`MAX_BATCH`].
 const MIN_SLOPE: f64 = 1e-3;
@@ -483,9 +545,9 @@ impl DispatchCost {
         }
     }
 
-    /// Folds in one completed dispatch.
-    fn record(&mut self, batch: u32, elapsed: Duration) {
-        let batch = batch as f64;
+    /// Folds in one completed dispatch that traced `batch` samples of the
+    /// whole image, a fraction of one for a band.
+    fn record(&mut self, batch: f64, elapsed: Duration) {
         let ms = elapsed.as_secs_f64() * 1000.;
 
         let per_sample = ms / batch;
@@ -521,6 +583,14 @@ impl DispatchCost {
             / n
     }
 
+    /// Whether the batch sizes in the window are too alike to tell the two
+    /// terms apart
+    fn too_alike(&self) -> bool {
+        let n = self.history.len() as f64;
+        let mean = self.history.iter().map(|(b, _)| b).sum::<f64>() / n;
+        self.batch_variance() < MIN_BATCH_VARIANCE.min(MIN_RELATIVE_BATCH_VARIANCE * mean * mean)
+    }
+
     /// Least squares over [`Self::history`], falling back to correcting the
     /// slope alone while the batch size sits still.
     fn fit(&mut self) {
@@ -529,7 +599,7 @@ impl DispatchCost {
         let mean_ms = self.history.iter().map(|(_, ms)| ms).sum::<f64>() / n;
         let variance = self.batch_variance();
 
-        if variance < MIN_BATCH_VARIANCE {
+        if self.too_alike() {
             // One batch size tells us what a dispatch costs there and nothing
             // about how that splits. Charge the drift to the samples and leave
             // the fixed part where the last fit put it, so the estimate at
@@ -560,23 +630,36 @@ impl DispatchCost {
     /// pinned the batch size there, right or wrong. Nothing else in the loop
     /// moves the batch size, so the model has to ask.
     fn needs_probe(&self) -> bool {
-        self.history.len() == COST_HISTORY && self.batch_variance() < MIN_BATCH_VARIANCE
+        self.history.len() == COST_HISTORY && self.too_alike()
     }
 
-    /// Batch size whose samples fill [`TARGET_DISPATCH`], given what the
-    /// dispatch before it was.
-    fn target_batch(&self, current: u32) -> u32 {
-        if self.needs_probe() {
-            // Step away from a batch size that has told us all it can, so the
-            // next fit has two of them to compare. Downwards at the ceiling,
-            // where there is no room to step up.
-            return if current >= MAX_BATCH {
-                current / 2
+    /// What to go on with once the first batch has been measured: what fills
+    /// the budget, up to `batch`. Not grown into by doubling, since the first
+    /// batch was split to be measured rather than for what it costs.
+    fn first_step(&self, batch: u32) -> Step {
+        let target_ms = TARGET_DISPATCH.as_secs_f64() * 1000.;
+        Step::for_work((target_ms / self.slope).min(batch.max(1) as f64))
+    }
+
+    /// Step whose samples fill [`TARGET_DISPATCH`], given the one before it.
+    /// Grows by at most double, so a single anomalously cheap dispatch cannot
+    /// blow it up and stall the next frame.
+    fn next_step(&self, current: Step) -> Step {
+        let target_ms = TARGET_DISPATCH.as_secs_f64() * 1000.;
+        let work = current.work();
+        let next = if self.needs_probe() {
+            // Step away from a size that has told us all it can, so the next
+            // fit has two of them to compare. Downwards at the ceiling, and
+            // from a sample or less, where doubling would overrun the budget.
+            if current.batch >= MAX_BATCH || work <= 1. {
+                work / 2.
             } else {
-                current.saturating_mul(2)
-            };
-        }
-        (TARGET_DISPATCH.as_secs_f64() * 1000. / self.slope) as u32
+                work * 2.
+            }
+        } else {
+            (target_ms / self.slope).min(work * 2.)
+        };
+        Step::for_work(next)
     }
 
     /// Milliseconds a sample costs the caller, fixed part included. `None`
@@ -668,7 +751,8 @@ pub struct Renderer<'a> {
     sample_count_buffer: wgpu::Buffer,
     gbuffer: wgpu::Buffer,
     /// Scratch copy the post-processing chain runs on, so the accumulator is
-    /// never written by a post-processor. `None` when there is no chain.
+    /// never written by a post-processor. `None` when there is no chain and
+    /// nothing has been traced in bands.
     post_buffer: Option<wgpu::Buffer>,
     bind_group: wgpu::BindGroup,
     camera_buffer: wgpu::Buffer,
@@ -685,6 +769,9 @@ pub struct Renderer<'a> {
     /// Times the whole chain has run, for the tests that say how often it must.
     #[cfg(test)]
     chain_runs: u32,
+    /// Traces every sample in this many bands, whatever it costs
+    #[cfg(test)]
+    forced_bands: Option<u32>,
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
 }
@@ -809,7 +896,8 @@ impl<'a> Renderer<'a> {
             variance_threshold: config.variance_threshold,
             restart_index: config.seed,
             light_count: world_buffers.light_count,
-            _padding: [0; 2],
+            band: 0,
+            bands: 1,
         };
         let config_buffer = create_and_upload_buffer(
             device,
@@ -899,6 +987,8 @@ impl<'a> Renderer<'a> {
             timer: GpuTimer::new(device, queue),
             #[cfg(test)]
             chain_runs: 0,
+            #[cfg(test)]
+            forced_bands: None,
             device,
             queue,
         };
@@ -1235,9 +1325,24 @@ impl<'a> Renderer<'a> {
     ) -> Result<(), Box<dyn Error>> {
         // Number of samples already accumulated into the output buffer.
         let mut completed = 0;
-        // Seeded from the configured batch size, then continuously re-tuned to
-        // keep the work in a single dispatch inside TARGET_DISPATCH.
-        let mut batch_size = self.config.samples_per_batch.max(1);
+        // A first batch in bands to measure what a sample costs, then the
+        // configured batch size or less, continuously re-tuned to keep the
+        // work in a single dispatch inside TARGET_DISPATCH.
+        let start = Step::start(self.config.samples_per_batch);
+        let mut step = start;
+        // The step the batch being traced band by band was started with, and
+        // its next band. Kept until the batch is done, so a new step cannot
+        // leave rows out.
+        let mut banded: Option<(Step, u32)> = None;
+        // Work and wall clock time of the dispatches of the batch being
+        // traced, and how many. Recorded as their mean once it is done, which
+        // evens out bands that cost more than others for what they cover.
+        let mut traced = (0., Duration::ZERO, 0);
+        // Whether the first batch since the cost model was reset is done. It
+        // only picks the step to go on with: a batch in bands costs another
+        // amount per sample than what follows it, and the fit is better off
+        // without it.
+        let mut measured = false;
         // What a dispatch costs. Dominated by the scene rather than by the
         // view, so it deliberately survives camera changes and only has to
         // re-converge when the scene changes character.
@@ -1272,15 +1377,24 @@ impl<'a> Renderer<'a> {
                     // only costs a dispatch and leaves a window where a caller
                     // sees black.
                     completed = 0;
-                    // Get an image of the new view out as fast as possible,
-                    // then grow back into the budget. Carrying a large batch
-                    // across the restart would spend a whole dispatch before
-                    // showing anything of where the camera now points.
-                    batch_size = 1;
+                    banded = None;
+                    traced = (0., Duration::ZERO, 0);
                 }
                 if outcome.reset_cost {
                     cost = DispatchCost::new();
                     first_dispatch = true;
+                    measured = false;
+                    // A batch sized for the old scene can stall on the new
+                    if banded.is_none() {
+                        step = start;
+                    }
+                }
+                if outcome.restart {
+                    // Get an image of the new view out as fast as possible,
+                    // then grow back into the budget. Carrying a large batch
+                    // across the restart would spend a whole dispatch before
+                    // showing anything of where the camera now points.
+                    step = step.restarted();
                 }
                 if outcome.republish && completed > 0 && completed >= self.config.samples_per_pixel
                 {
@@ -1303,10 +1417,26 @@ impl<'a> Renderer<'a> {
                 continue;
             }
 
+            #[cfg(test)]
+            if let Some(bands) = self.forced_bands {
+                step = Step { batch: 1, bands };
+            }
+            let (dispatch_step, band) = banded.unwrap_or((step, 0));
             // Never overshoot the requested sample count.
-            let batch = batch_size.min(samples_per_pixel - completed);
+            let batch = dispatch_step.batch.min(samples_per_pixel - completed);
+            let stripes = self.height.div_ceil(8);
+            let bands = dispatch_step.bands.min(stripes);
+            // A caller repainting between bands must not see a batch half
+            // traced, so a copy made once it is done is what gets published
+            if bands > 1 && self.post_buffer.is_none() {
+                self.post_buffer = Some(post_buffer(self.device, self.width, self.height));
+            }
+            let band_stripes = (stripes - band).div_ceil(bands);
+            let batch_done = band + 1 >= bands;
             self.render_config.sample_count = completed;
             self.render_config.samples_per_batch = batch;
+            self.render_config.band = band;
+            self.render_config.bands = bands;
             self.queue.write_buffer(
                 &self.config_buffer,
                 0,
@@ -1322,13 +1452,15 @@ impl<'a> Renderer<'a> {
                 &self.pipeline,
                 &self.bind_group,
                 self.width.div_ceil(8),
-                self.height.div_ceil(8),
+                band_stripes,
                 self.timer.as_mut(),
                 "trace",
             );
 
             let last_batch = completed + batch >= samples_per_pixel;
-            self.encode_chain(&mut encoder, completed, last_batch);
+            if batch_done {
+                self.encode_chain(&mut encoder, completed, last_batch);
+            }
 
             // After the last timed pass and before `finish`, so the resolve
             // sees every timestamp this command buffer wrote.
@@ -1353,23 +1485,37 @@ impl<'a> Renderer<'a> {
                 report_dispatch(batch, dispatch_time, &timer.take(self.device));
             }
 
-            completed += batch;
-
+            let work = batch as f64 * band_stripes as f64 / stripes as f64;
             if first_dispatch {
                 first_dispatch = false;
             } else {
-                cost.record(batch, dispatch_time);
-                // Grow at most by doubling, so a single anomalously cheap
-                // dispatch cannot blow the batch size up and stall the next
-                // frame.
-                batch_size = cost
-                    .target_batch(batch)
-                    .clamp(1, (batch_size * 2).min(MAX_BATCH));
+                traced = (traced.0 + work, traced.1 + dispatch_time, traced.2 + 1);
             }
 
-            let ms_per_sample = cost
-                .ms_per_sample()
-                .unwrap_or_else(|| dispatch_time.as_secs_f64() * 1000. / batch as f64);
+            if !batch_done {
+                banded = Some((dispatch_step, band + 1));
+                continue;
+            }
+            banded = None;
+            completed += batch;
+
+            let (traced_work, traced_time, dispatches) = std::mem::take(&mut traced);
+            if dispatches > 0 {
+                let (work, time) = (traced_work / dispatches as f64, traced_time / dispatches);
+                if measured {
+                    cost.record(work, time);
+                    step = cost.next_step(step);
+                } else {
+                    let mut first = DispatchCost::new();
+                    first.record(work, time);
+                    step = first.first_step(self.config.samples_per_batch);
+                    measured = true;
+                }
+            }
+
+            let ms_per_sample = cost.ms_per_sample().unwrap_or_else(|| {
+                dispatch_time.as_secs_f64() * 1000. * dispatch_step.bands as f64 / batch as f64
+            });
 
             output.send(self.progress(completed, ms_per_sample))?;
         }
@@ -1558,7 +1704,7 @@ fn create_and_upload_buffer<T: bytemuck::Pod>(
 #[cfg(test)]
 mod test {
     use crate::renderer::{
-        DispatchCost, MAX_BATCH, TARGET_DISPATCH, calculate_estimated_time_left,
+        DispatchCost, MAX_BATCH, Step, TARGET_DISPATCH, calculate_estimated_time_left,
     };
     use std::time::Duration;
 
@@ -1568,22 +1714,31 @@ mod test {
     /// `cost_ms` is given the dispatch index as well as the batch size, so a
     /// test can make the first dispatches cost what warm-up makes them cost.
     fn settle(cost_ms: impl Fn(u32, usize) -> f64, start_batch: u32) -> Vec<u32> {
+        settle_steps(|s, d| cost_ms(s.batch, d), start_batch)
+            .into_iter()
+            .map(|s| s.batch)
+            .collect()
+    }
+
+    /// As [`settle`], with a cost function of the whole step, bands included
+    fn settle_steps(cost_ms: impl Fn(Step, usize) -> f64, start_batch: u32) -> Vec<Step> {
         let mut cost = DispatchCost::new();
-        let mut batch = start_batch;
-        let mut batches = Vec::new();
+        let mut step = Step {
+            batch: start_batch,
+            bands: 1,
+        };
+        let mut steps = Vec::new();
 
         for dispatch in 0..400 {
-            batches.push(batch);
+            steps.push(step);
             cost.record(
-                batch,
-                Duration::from_secs_f64(cost_ms(batch, dispatch) / 1000.),
+                step.work(),
+                Duration::from_secs_f64(cost_ms(step, dispatch) / 1000.),
             );
-            batch = cost
-                .target_batch(batch)
-                .clamp(1, (batch * 2).min(MAX_BATCH));
+            step = cost.next_step(step);
         }
 
-        batches
+        steps
     }
 
     /// Mean throughput in samples per millisecond once the feedback has
@@ -1664,24 +1819,72 @@ mod test {
     }
 
     #[test]
-    fn test_dispatch_cost_keeps_expensive_samples_in_small_batches() {
-        // No fixed term worth speaking of and a sample that costs more than the
-        // whole budget: one sample per dispatch is the right answer, and the
-        // occasional probe must not turn into a standing larger batch.
-        let batches = settle(|b, _| 0.2 + 30. * b as f64, 4);
-        let settled = &batches[batches.len() / 2..];
+    fn test_dispatch_cost_splits_samples_that_overrun_the_budget() {
+        // A sample costs ten times the budget, as a large mesh does: a sample
+        // is split into bands that each fit, and probing never runs a
+        // dispatch to a whole sample or more.
+        let cost_ms = |s: Step, _: usize| 0.2 + 120. * s.work();
+        let steps = settle_steps(cost_ms, 4);
+        let settled = &steps[steps.len() / 2..];
 
-        let ones = settled.iter().filter(|&&b| b == 1).count();
+        for s in settled {
+            assert_eq!(1, s.batch);
+            assert!(
+                cost_ms(*s, 0) <= 2.5 * TARGET_DISPATCH.as_secs_f64() * 1000.,
+                "a dispatch of {:?} costs {} ms",
+                s,
+                cost_ms(*s, 0)
+            );
+        }
+        let within = settled
+            .iter()
+            .filter(|s| cost_ms(**s, 0) <= TARGET_DISPATCH.as_secs_f64() * 1000. * 1.1)
+            .count();
         assert!(
-            ones * 4 > settled.len() * 3,
-            "only {} of {} dispatches used a batch of one",
-            ones,
+            within * 4 > settled.len() * 3,
+            "only {} of {} dispatches kept to the budget",
+            within,
             settled.len()
         );
+        // Probes split finer, which costs submissions but never a frame
+        let fine = settled.iter().filter(|s| s.bands <= 20).count();
         assert!(
-            settled.iter().all(|&b| b <= 4),
-            "probing ran the batch size up to {}",
-            settled.iter().max().unwrap()
+            fine * 4 > settled.len() * 3,
+            "only {} of {} dispatches used 20 bands or fewer",
+            fine,
+            settled.len()
+        );
+    }
+
+    #[test]
+    fn test_dispatch_cost_splits_under_queue_latency() {
+        // Each band waits through a display frame it does not cost, which
+        // must not read as the sample getting dearer the more it is split.
+        let cost_ms = |s: Step, _: usize| 16.7 + 120. * s.work();
+        let steps = settle_steps(cost_ms, 1);
+        let settled = &steps[steps.len() / 2..];
+        let bands: Vec<u32> = settled.iter().map(|s| s.bands).collect();
+        let fine = bands.iter().filter(|&&b| (10..=20).contains(&b)).count();
+        assert!(fine * 4 > bands.len() * 3, "settled on {:?}", bands);
+    }
+
+    #[test]
+    fn test_steps_for_work() {
+        assert_eq!(Step { batch: 3, bands: 1 }, Step::for_work(3.7));
+        assert_eq!(Step { batch: 1, bands: 4 }, Step::for_work(0.25));
+        assert_eq!(
+            Step {
+                batch: MAX_BATCH,
+                bands: 1
+            },
+            Step::for_work(1000.)
+        );
+        assert_eq!(
+            Step {
+                batch: 1,
+                bands: 64
+            },
+            Step::for_work(0.)
         );
     }
 
@@ -1693,7 +1896,7 @@ mod test {
         // The fixed part is the caller's to wait through, so it belongs in the
         // reported rate even though the batch size is not tuned against it.
         for _ in 0..100 {
-            cost.record(8, Duration::from_secs_f64((6.0 + 2.5 * 8.) / 1000.));
+            cost.record(8., Duration::from_secs_f64((6.0 + 2.5 * 8.) / 1000.));
         }
         let per_sample = cost.ms_per_sample().unwrap();
         assert!(

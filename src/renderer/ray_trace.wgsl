@@ -216,6 +216,10 @@ struct RenderConfig {
     // to a lit scene compiles nothing; `has_lights` still strips next-event
     // estimation from a scene with none.
     light_count: u32,
+    // The band this dispatch traces, of `bands`. Band b is every `bands`th
+    // stripe of 8 rows from stripe b, so each covers the whole image.
+    band: u32,
+    bands: u32,
 }
 
 // An emitter, plus its share of the scene's emitted power. `sample_light` and
@@ -2419,11 +2423,12 @@ const ADAPTIVE_LUMINANCE_FLOOR = 1e-4;
 // workgroup stay coherent through the first bounce or two.
 @compute @workgroup_size(8, 8)
 fn compute(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    if (global_id.x >= width || global_id.y >= height) {
+    let stripe = (global_id.y / 8u) * config.bands + config.band;
+    let pixel = vec2<u32>(global_id.x, stripe * 8u + global_id.y % 8u);
+    if (pixel.x >= width || pixel.y >= height) {
         return;
     }
-    let index = global_id.y * width + global_id.x;
-    let pixel = global_id.xy;
+    let index = pixel.y * width + pixel.x;
 
     // A restart (accumulation reset on camera/depth change) discards whatever
     // the buffers held for a previous, unrelated accumulation.
