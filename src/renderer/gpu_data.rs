@@ -318,9 +318,9 @@ pub struct GpuRenderConfig {
     /// added to a lit scene compiles nothing; `has_lights` is the override
     /// that still strips next-event estimation from a scene with none.
     pub light_count: u32,
-    /// WGSL rounds a struct containing a `vec3<f32>` up to its 16-byte
-    /// alignment, so the uniform is 48 bytes whether these two words are
-    /// spelled out or not. Spelled out, `size_of` agrees with the binding size
-    /// the layout asks for.
-    pub _padding: [u32; 2],
+    /// The band this dispatch traces, of `bands`: every `bands`th stripe of
+    /// 8 rows, from stripe `band`
+    pub band: u32,
+    /// Bands a batch is traced in, 1 for the whole image at once
+    pub bands: u32,
 }

@@ -156,6 +156,22 @@ fn fresh(scene: Scene) -> Vec<f32> {
     read(&rx.into_iter().last().unwrap())
 }
 
+#[test]
+fn a_sample_traced_in_bands_renders_what_one_dispatch_does() {
+    let (device, queue) = get_wgpu_device_and_queue();
+    let (tx, rx) = channel();
+    let (_u, updates) = channel();
+    let (_a, abort) = channel();
+    let mut renderer = Renderer::new(scene(), device, queue).unwrap();
+    // Six stripes of 8 rows: two in the first band, one in each other
+    renderer.forced_bands = Some(5);
+    renderer.render(&tx, &updates, &abort, false).unwrap();
+    drop(tx);
+    let progress: Vec<RenderProgress> = rx.into_iter().collect();
+    assert_eq!(1, progress.len(), "a band reported progress of its own");
+    assert_bit_identical("banded", &fresh(scene()), &read(&progress[0]));
+}
+
 /// A render running on its own thread, idling once it is done, as an
 /// interactive caller runs one.
 struct Live {
